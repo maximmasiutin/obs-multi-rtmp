@@ -15,6 +15,7 @@
 #include <QCryptographicHash>
 
 #include "push-widget.h"
+#include "edit-targets-dialog.h"
 #include "plugin-support.h"
 #include "helpers.h"
 
@@ -131,21 +132,40 @@ public:
         layout_->setSizeConstraint(QLayout::SetMinAndMaxSize);
 
         // init widget
-        auto addButton = new QPushButton(obs_module_text("Btn.NewTarget"), container_);
-        QObject::connect(addButton, &QPushButton::clicked, [this]() {
-            auto& global = GlobalMultiOutputConfig();
-            auto newId = GenerateId(global);
-            auto target = std::make_shared<OutputTargetConfig>();
-            target->id = newId;
-            global.targets.emplace_back(target);
-            auto pushWidget = AddPushWidget(newId);
-            if (pushWidget->ShowEditDlg()) {
-                SaveConfig();
-            } else {
-                DeletePushWidget(newId);
+        auto editTargetsButton = new QPushButton(obs_module_text("Btn.EditTargets"), container_);
+        QObject::connect(editTargetsButton, &QPushButton::clicked, [this]() {
+            for (auto x : GetAllPushWidgets()) {
+                if (x->IsRunning()) {
+                    QMessageBox(
+                        QMessageBox::Icon::Warning,
+                        obs_module_text("Notice.Title"),
+                        obs_module_text("Error.EditActive"),
+                        QMessageBox::StandardButton::Ok,
+                        this
+                    ).exec();
+                    return;
+                }
             }
+
+            auto& global = GlobalMultiOutputConfig();
+
+            // A vendor set_target that runs inside the dialog's event loop is refused (UpsertTarget),
+            // since the accepted dialog replaces the whole config with its older snapshot.
+            editingTargets_ = true;
+            auto resetEditing = finally([this] { editingTargets_ = false; });
+            auto result = showEditTargetsDialog(SerializeMultiOutputConfig(global), this);
+            if (!result.has_value())
+                return;
+
+            auto edited = DeserializeMultiOutputConfig(*result);
+            if (!edited.has_value())
+                return;
+
+            global = *edited;
+            SaveConfig();
+            LoadConfig();
         });
-        layout_->addWidget(addButton);
+        layout_->addWidget(editTargetsButton);
 
         // start all, stop all
         auto allBtnContainer = new QWidget(this);
@@ -165,7 +185,7 @@ public:
             for (auto x : GetAllPushWidgets())
                 x->StopStreaming();
         });
- 
+
         // load and show outputs
         outputsContainer_ = new OutputsListWidget(container_);
         outputsContainer_->setDragDropMode(QAbstractItemView::InternalMove);
@@ -319,6 +339,9 @@ public:
 
     // ---- vendor API support (see the vendor section below the class) ----
 
+    // UI thread only: set for the whole nested event loop of the Edit Targets dialog.
+    bool editingTargets_ = false;
+
     PushWidget* FindPushWidget(const std::string& targetId)
     {
         const QString id = QString::fromStdString(targetId);
@@ -372,6 +395,10 @@ public:
         auto existing = FindById(global.targets, wanted.id);
         if (existing && IsTargetRunning(wanted.id)) {
             result.error = "target running";
+            return result;
+        }
+        if (editingTargets_) {
+            result.error = "target editing";
             return result;
         }
         // The edit dialog holds a private copy of this config and writes it back on accept.
@@ -834,6 +861,31 @@ bool obs_module_load()
     // the vendor handlers hop through lives on it for the module's lifetime.
     s_dock = dock;
     s_dispatcher = new QObject();
+
+    obs_hotkey_register_frontend(
+        "obs-multi-rtmp.start_all",
+        obs_module_text("Hotkey.StartAllTargets"),
+        [](void* private_data, obs_hotkey_id, obs_hotkey_t*, bool pressed) {
+            auto dock = static_cast<MultiOutputWidget*>(private_data);
+            if (!pressed || !dock)
+                return;
+            for (auto x : dock->GetAllPushWidgets())
+                x->StartStreaming();
+        },
+        dock
+    );
+    obs_hotkey_register_frontend(
+        "obs-multi-rtmp.stop_all",
+        obs_module_text("Hotkey.StopAllTargets"),
+        [](void* private_data, obs_hotkey_id, obs_hotkey_t*, bool pressed) {
+            auto dock = static_cast<MultiOutputWidget*>(private_data);
+            if (!pressed || !dock)
+                return;
+            for (auto x : dock->GetAllPushWidgets())
+                x->StopStreaming();
+        },
+        dock
+    );
 
     blog(LOG_INFO, TAG "version: %s by SoraYuki https://github.com/sorayuki/obs-multi-rtmp/", PLUGIN_VERSION);
 
